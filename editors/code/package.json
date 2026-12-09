@@ -24,12 +24,35 @@
           "default": "",
           "scope": "machine",
           "description": "Path to the sqruff executable. If empty, the extension tries the bundled binary and then PATH."
+        },
+        "sqruff.dialectMap": {
+          "type": "object",
+          "default": {
+            "tsql": "tsql",
+            "mssql": "tsql",
+            "postgres": "postgres",
+            "postgresql": "postgres",
+            "pgsql": "postgres",
+            "plpgsql": "postgres"
+          },
+          "description": "Desktop LSP: map VS Code language IDs to sqruff dialects. Mapped dialects override config files for that document; unmapped IDs use config files. Generic sql has no default mapping: add sql: tsql for SQL Server. Reload the window after adding a new language ID.",
+          "properties": {
+            "sql": {
+              "type": "string",
+              "enum": ["ansi", "athena", "bigquery", "clickhouse", "databricks", "db2", "duckdb", "exasol", "greenplum", "hive", "mariadb", "materialize", "mysql", "oracle", "postgres", "redshift", "snowflake", "soql", "sparksql", "sqlite", "teradata", "tsql", "trino"]
+            }
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     }
   },
   "activationEvents": [
     "onLanguage:sql",
+    "onLanguage:tsql",
+    "onLanguage:mssql",
     "onLanguage:postgres",
     "onLanguage:postgresql",
     "onLanguage:pgsql",

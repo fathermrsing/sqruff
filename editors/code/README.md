@@ -71,6 +71,37 @@ maintains two integrations:
 - VS Code: [`editors/code`](editors/code)
 - Zed: [`editors/zed`](editors/zed)
 
+### Desktop language-mode dialects
+
+The desktop extension passes `sqruff.dialectMap` to the LSP. Each document uses
+its own VS Code language ID, including after switching language modes. Diagnostics,
+semantic highlighting, document formatting and range formatting use the same dialect.
+
+For SQL Server in generic **SQL** mode and PostgreSQL in **Postgres** mode, add to
+VS Code user settings (no project config required):
+
+```json
+"sqruff.dialectMap": {
+  "sql": "tsql",
+  "postgres": "postgres",
+  "postgresql": "postgres",
+  "pgsql": "postgres",
+  "plpgsql": "postgres"
+}
+```
+
+By default, Postgres aliases map to `postgres`, and `tsql`/`mssql` map to `tsql`.
+Generic `sql` has no default mapping: it uses the dialect from configuration files.
+An explicit language mapping overrides the dialect in global and project config
+files for that document only. All other settings (indentation, line length, rules)
+still come from configuration files. CLI behavior is unchanged.
+
+Mapping changes restart the language server. Reload the window after adding a new
+language ID to update the document selector. The mapped language must be registered
+by VS Code or another extension. This setting applies to the desktop/native extension,
+not the browser/WASM extension. Invalid dialect names are logged and fall back to
+configuration files.
+
 ## Documentation
 
 Full documentation: [playground.quary.dev/docs](https://playground.quary.dev/docs/)

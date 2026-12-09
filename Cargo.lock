@@ -2069,6 +2069,7 @@ dependencies = [
  "js-sys",
  "lsp-server",
  "lsp-types",
+ "serde",
  "serde-wasm-bindgen",
  "serde_json",
  "sqruff-lib",

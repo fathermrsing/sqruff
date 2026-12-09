@@ -188,6 +188,7 @@ where
             sqruff_lsp::run_with_config_options(sqruff_lsp::ConfigOptions {
                 extra_config_path: cli.config,
                 ignore_local_config: cli.ignore_local_config,
+                ..Default::default()
             });
             0
         }

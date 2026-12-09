@@ -58,6 +58,21 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
   );
 
+  const readDialectMap = () =>
+    vscode.workspace
+      .getConfiguration("sqruff")
+      .get<Record<string, string>>("dialectMap") ?? {};
+  const languages = new Set([
+    "sql",
+    "tsql",
+    "mssql",
+    "postgres",
+    "postgresql",
+    "pgsql",
+    "plpgsql",
+    ...Object.keys(readDialectMap()),
+  ]);
+
   const lspSearchPaths = [
     path.join(
       context.extensionPath,
@@ -102,16 +117,19 @@ export function activate(context: vscode.ExtensionContext) {
   };
 
   const cl = new LanguageClient("sqruff-lsp", "Sqruff LSP", serverOptions, {
-    documentSelector: [
-      { language: "sql" },
-      { language: "postgres" },
-      { language: "postgresql" },
-      { language: "pgsql" },
-      { language: "plpgsql" },
-    ],
+    documentSelector: [...languages].map((language) => ({ language })),
+    initializationOptions: () => ({ dialectMap: readDialectMap() }),
   });
 
-  cl.start();
+  context.subscriptions.push(
+    cl,
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("sqruff.dialectMap")) {
+        void cl.restart();
+      }
+    }),
+  );
+  void cl.start();
 }
 
 export function deactivate() {}

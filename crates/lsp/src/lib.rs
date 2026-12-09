@@ -18,6 +18,7 @@ use lsp_types::{
     ServerCapabilities, TextDocumentIdentifier, TextDocumentItem, TextDocumentSyncCapability,
     TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqruff_lib::core::config::FluffConfig;
 use sqruff_lib::core::linter::core::Linter;
@@ -26,11 +27,21 @@ use sqruff_lib::ignore::IgnoreFile;
 use sqruff_lib::templaters::RAW_TEMPLATER;
 use wasm_bindgen::prelude::*;
 
+/// Initialization options sent by the editor client.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializationOptions {
+    /// Map VS Code language IDs to sqruff dialect names.
+    #[serde(default)]
+    dialect_map: HashMap<String, String>,
+}
+
 /// Configuration discovery policy retained for initialization and reloads.
 #[derive(Default)]
 pub struct ConfigOptions {
     pub extra_config_path: Option<String>,
     pub ignore_local_config: bool,
+    pub dialect_map: HashMap<String, String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +84,7 @@ pub struct LanguageServer {
     linter: Linter,
     send_diagnostics_callback: Box<dyn Fn(PublishDiagnosticsParams)>,
     documents: HashMap<Uri, String>,
+    document_language_ids: HashMap<Uri, String>,
     config_options: ConfigOptions,
     #[cfg(not(target_arch = "wasm32"))]
     workspace_root: PathBuf,
@@ -169,11 +181,47 @@ impl LanguageServer {
             linter: Linter::new(config, None, Some(templater), false).unwrap(),
             send_diagnostics_callback: Box::new(send_diagnostics_callback),
             documents: HashMap::new(),
+            document_language_ids: HashMap::new(),
             config_options,
             #[cfg(not(target_arch = "wasm32"))]
             ignore_file: load_ignore_file(&workspace_root),
             #[cfg(not(target_arch = "wasm32"))]
             workspace_root,
+        }
+    }
+
+    fn document_linter(&self, uri: &Uri) -> Option<Linter> {
+        let language_id = self.document_language_ids.get(uri)?;
+        let dialect = self.config_options.dialect_map.get(language_id)?;
+        let dialect = match dialect.parse() {
+            Ok(dialect) => dialect,
+            Err(err) => {
+                eprintln!("Invalid dialect mapping for {language_id}: {err}");
+                return None;
+            }
+        };
+        let mut config = match file_uri_to_path(uri) {
+            Some(path) => self.linter.config().make_child_from_path(&path).ok()?,
+            None => self.linter.config().clone(),
+        };
+        if let Err(err) = config.override_dialect(dialect) {
+            eprintln!("Cannot override dialect for {language_id}: {err}");
+            return None;
+        }
+        let templater = Linter::get_templater(&config).unwrap_or(&RAW_TEMPLATER);
+        Linter::new(config, None, Some(templater), false).ok()
+    }
+
+    fn format_document_source(
+        &mut self,
+        uri: &Uri,
+        source: &str,
+        filename: Option<String>,
+    ) -> String {
+        if let Some(linter) = self.document_linter(uri) {
+            Self::format_with_linter(&linter, source, filename)
+        } else {
+            self.format_source(source, filename)
         }
     }
 
@@ -221,7 +269,9 @@ impl LanguageServer {
         };
 
         let filename = file_uri_to_path(uri).map(|path| path.to_string_lossy().to_string());
-        let data = semantic::semantic_tokens(&self.linter, text, filename);
+        let document_linter = self.document_linter(uri);
+        let linter = document_linter.as_ref().unwrap_or(&self.linter);
+        let data = semantic::semantic_tokens(linter, text, filename);
         SemanticTokens {
             result_id: None,
             data,
@@ -235,16 +285,20 @@ impl LanguageServer {
 
         let text = self.documents.get(&uri).cloned().unwrap();
         let filename = file_uri_to_path(&uri).map(|path| path.to_string_lossy().to_string());
-        let new_text = self.format_source(&text, filename);
+        let new_text = self.format_document_source(&uri, &text, filename);
         self.documents.insert(uri.clone(), new_text.clone());
         Self::build_edits(new_text)
     }
 
     fn format_source(&mut self, source: &str, filename: Option<String>) -> String {
-        match self.linter.lint_string(source, filename, true) {
+        Self::format_with_linter(&self.linter, source, filename)
+    }
+
+    fn format_with_linter(linter: &Linter, source: &str, filename: Option<String>) -> String {
+        match linter.lint_string(source, filename, true) {
             Ok(tree) => {
                 let fixed = tree.fix_string();
-                sqruff_lib::core::plpgsql::format_plpgsql_bodies(&self.linter, &fixed)
+                sqruff_lib::core::plpgsql::format_plpgsql_bodies(linter, &fixed)
             }
             Err(e) => {
                 eprintln!("Failed to format source: {}", e.value);
@@ -283,7 +337,7 @@ impl LanguageServer {
             return Vec::new();
         };
         let filename = file_uri_to_path(&uri).map(|path| path.to_string_lossy().to_string());
-        let formatted = self.format_source(&text, filename);
+        let formatted = self.format_document_source(&uri, &text, filename);
         if formatted == text {
             return Vec::new();
         }
@@ -312,11 +366,12 @@ impl LanguageServer {
                 let params: DidOpenTextDocumentParams = serde_json::from_value(params).unwrap();
                 let TextDocumentItem {
                     uri,
-                    language_id: _,
+                    language_id,
                     version: _,
                     text,
                 } = params.text_document;
 
+                self.document_language_ids.insert(uri.clone(), language_id);
                 self.check_file(uri.clone(), &text);
                 self.documents.insert(uri, text);
             }
@@ -332,6 +387,12 @@ impl LanguageServer {
             DidCloseTextDocument::METHOD => {
                 let params: DidCloseTextDocumentParams = serde_json::from_value(params).unwrap();
                 self.documents.remove(&params.text_document.uri);
+                self.document_language_ids.remove(&params.text_document.uri);
+                (self.send_diagnostics_callback)(PublishDiagnosticsParams::new(
+                    params.text_document.uri,
+                    Vec::new(),
+                    None,
+                ));
             }
             DidSaveTextDocument::METHOD => {
                 let params: DidSaveTextDocumentParams = serde_json::from_value(params).unwrap();
@@ -373,7 +434,9 @@ impl LanguageServer {
         }
 
         let filename = file_uri_to_path(&uri).map(|path| path.to_string_lossy().to_string());
-        let result = match self.linter.lint_string(text, filename, false) {
+        let document_linter = self.document_linter(&uri);
+        let linter = document_linter.as_ref().unwrap_or(&self.linter);
+        let result = match linter.lint_string(text, filename, false) {
             Ok(result) => result,
             Err(e) => {
                 eprintln!("Failed to check file: {}", e.value);
@@ -665,7 +728,17 @@ pub fn run_with_config_options(config_options: ConfigOptions) {
     io_threads.join().unwrap();
 }
 
-fn main_loop(connection: Connection, init_param: InitializeParams, config_options: ConfigOptions) {
+fn main_loop(
+    connection: Connection,
+    init_param: InitializeParams,
+    mut config_options: ConfigOptions,
+) {
+    if let Some(options) = init_param.initialization_options.clone() {
+        match serde_json::from_value::<InitializationOptions>(options) {
+            Ok(options) => config_options.dialect_map = options.dialect_map,
+            Err(err) => eprintln!("Invalid initialization options: {err}"),
+        }
+    }
     let sender = connection.sender.clone();
     let workspace_root = workspace_root_from_initialize(&init_param);
     let mut lsp = LanguageServer::new_with_workspace_root(
@@ -1049,6 +1122,7 @@ mod tests {
             ConfigOptions {
                 extra_config_path: Some(extra.to_string_lossy().into_owned()),
                 ignore_local_config: true,
+                ..Default::default()
             },
             |_| {},
         );
@@ -1135,6 +1209,178 @@ mod tests {
             assert_eq!(edits.len(), 1);
             assert_eq!(edits[0].new_text, EXPECTED);
         }
+    }
+
+    #[test]
+    fn dialect_mapping_is_per_document_and_follows_language_changes() {
+        let root = TempRoot::new();
+        fs::write(root.path.join(".sqruff"), "[sqruff]\ndialect = postgres\nrules = LT02,LT05\n[sqruff:indentation]\ntab_space_size = 4\n").unwrap();
+        let (mut lsp, diagnostics) = diagnostics_lsp(&root.path);
+        lsp.config_options.dialect_map = HashMap::from_iter([
+            ("sql".into(), "tsql".into()),
+            ("postgres".into(), "postgres".into()),
+            ("invalid".into(), "not_a_dialect".into()),
+        ]);
+        let uri: Uri = "untitled:procedure.sql".parse().unwrap();
+        let pg_uri: Uri = "untitled:function.sql".parse().unwrap();
+        let source = "CREATE PROCEDURE dbo.test_proc\n    @id int\nAS\nBEGIN\n    SET NOCOUNT ON;\n    IF @id > 0\n    BEGIN\n        SELECT id FROM t WHERE id = @id;\n    END;\nEND;\nGO\n";
+        let open = |uri: &Uri, language: &str, source: &str| {
+            serde_json::json!({
+                "textDocument": {"uri": uri, "languageId": language, "version": 1, "text": source}
+            })
+        };
+        lsp.on_notification(DidOpenTextDocument::METHOD, open(&uri, "sql", source));
+        assert_eq!(
+            lsp.document_linter(&uri)
+                .unwrap()
+                .config()
+                .dialect_kind()
+                .as_ref(),
+            "tsql"
+        );
+        assert!(
+            diagnostics
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .diagnostics
+                .is_empty()
+        );
+        lsp.on_notification(
+            DidOpenTextDocument::METHOD,
+            open(&pg_uri, "postgres", "SELECT 1;\n"),
+        );
+        assert_eq!(
+            lsp.document_linter(&pg_uri)
+                .unwrap()
+                .config()
+                .dialect_kind()
+                .as_ref(),
+            "postgres"
+        );
+        assert_eq!(
+            lsp.document_linter(&uri)
+                .unwrap()
+                .config()
+                .dialect_kind()
+                .as_ref(),
+            "tsql"
+        );
+        assert_eq!(lsp.linter.config().dialect_kind().as_ref(), "postgres");
+
+        let formatted = lsp.format(uri.clone())[0].new_text.clone();
+        assert!(formatted.contains("    SET NOCOUNT ON;"));
+        assert!(!lsp.semantic_tokens(&uri).data.is_empty());
+        assert!(
+            lsp.format_range(
+                uri.clone(),
+                Range::new(Position::new(0, 0), Position::new(11, 0))
+            )
+            .is_empty()
+        );
+        lsp.on_notification(
+            DidChangeTextDocument::METHOD,
+            serde_json::json!({
+                "textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": source}]
+            }),
+        );
+        assert!(
+            diagnostics
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .diagnostics
+                .is_empty()
+        );
+
+        // VS Code changes language modes by closing and reopening the document.
+        lsp.on_notification(
+            DidCloseTextDocument::METHOD,
+            serde_json::json!({"textDocument": {"uri": uri}}),
+        );
+        assert!(!lsp.document_language_ids.contains_key(&uri));
+        assert!(
+            diagnostics
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .diagnostics
+                .is_empty()
+        );
+        lsp.on_notification(
+            DidOpenTextDocument::METHOD,
+            open(&uri, "postgres", "SELECT 1;\n"),
+        );
+        assert_eq!(
+            lsp.document_linter(&uri)
+                .unwrap()
+                .config()
+                .dialect_kind()
+                .as_ref(),
+            "postgres"
+        );
+        lsp.on_notification(
+            DidOpenTextDocument::METHOD,
+            open(&uri, "unknown", "SELECT 1;\n"),
+        );
+        assert!(lsp.document_linter(&uri).is_none());
+        lsp.on_notification(
+            DidOpenTextDocument::METHOD,
+            open(&uri, "invalid", "SELECT 1;\n"),
+        );
+        assert!(lsp.document_linter(&uri).is_none());
+    }
+
+    #[test]
+    fn dialect_mapping_overrides_nested_config_but_keeps_other_rules() {
+        let root = TempRoot::new();
+        let nested = root.path.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(root.path.join(".sqruff"), "[sqruff]\ndialect = postgres\n").unwrap();
+        fs::write(
+            nested.join(".sqruff"),
+            "[sqruff]\ndialect = sqlite\nrules = LT02\n[sqruff:indentation]\ntab_space_size = 8\n",
+        )
+        .unwrap();
+        let path = nested.join("test.sql");
+        fs::write(&path, "SELECT 1;\n").unwrap();
+        let uri = path_to_uri(&path);
+        let (mut lsp, _) = diagnostics_lsp(&root.path);
+        lsp.config_options
+            .dialect_map
+            .insert("sql".into(), "tsql".into());
+        lsp.document_language_ids.insert(uri.clone(), "sql".into());
+        let linter = lsp.document_linter(&uri).unwrap();
+        assert_eq!(linter.config().dialect_kind().as_ref(), "tsql");
+        let child = linter.config().make_child_from_path(&path).unwrap();
+        assert_eq!(child.dialect_kind().as_ref(), "tsql");
+        assert_eq!(
+            child.raw["indentation"]["tab_space_size"],
+            sqruff_lib::core::config::Value::Int(8)
+        );
+        assert!(lsp.reload_config());
+        assert_eq!(
+            lsp.document_linter(&uri)
+                .unwrap()
+                .config()
+                .dialect_kind()
+                .as_ref(),
+            "tsql"
+        );
+    }
+
+    #[test]
+    fn parses_dialect_mapping_initialization_options() {
+        let options: InitializationOptions = serde_json::from_value(serde_json::json!({
+            "dialectMap": {"sql": "tsql", "postgres": "postgres"}
+        }))
+        .unwrap();
+        assert_eq!(options.dialect_map["sql"], "tsql");
+        let options: InitializationOptions = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(options.dialect_map.is_empty());
     }
 
     #[test]
