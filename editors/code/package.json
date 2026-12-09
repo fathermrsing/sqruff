@@ -7,7 +7,7 @@
     "url": "https://github.com/quarylabs/sqruff.git"
   },
   "publisher": "Quary",
-  "version": "0.44.0",
+  "version": "0.44.2",
   "engines": {
     "vscode": "^1.96.0"
   },
@@ -24,6 +24,12 @@
           "default": "",
           "scope": "machine",
           "description": "Path to the sqruff executable. If empty, the extension tries the bundled binary and then PATH."
+        },
+        "sqruff.postgresOnly": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Desktop LSP: only handle PostgreSQL language modes (postgres, postgresql, pgsql, plpgsql). Generic SQL and other language modes are left untouched. Ignores sqruff.dialectMap when enabled. Reload the window after changing this setting."
         },
         "sqruff.dialectMap": {
           "type": "object",

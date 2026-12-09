@@ -71,6 +71,19 @@ maintains two integrations:
 - VS Code: [`editors/code`](editors/code)
 - Zed: [`editors/zed`](editors/zed)
 
+### Use sqruff only for PostgreSQL on desktop
+
+Set `"sqruff.postgresOnly": true` in VS Code user settings, then reload the
+window. Sqruff provides formatting, diagnostics, and semantic highlighting
+only for the `postgres`, `postgresql`, `pgsql`, and `plpgsql` language IDs.
+It always uses the PostgreSQL dialect for those documents, regardless of
+`sqruff.dialectMap` or the dialect in `.sqruff`. Other languages keep their
+existing editor providers. No file associations or CLI behavior change.
+
+A PostgreSQL language extension must register the language mode. For a `.sql`
+file that contains PostgreSQL, select **Postgres** in the status bar. Generic
+**SQL** mode does not use sqruff when this option is enabled.
+
 ### Desktop language-mode dialects
 
 The desktop extension passes `sqruff.dialectMap` to the LSP. Each document uses

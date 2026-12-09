@@ -58,20 +58,30 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
   );
 
+  const postgresLanguages = ["postgres", "postgresql", "pgsql", "plpgsql"];
+  const postgresOnly = vscode.workspace
+    .getConfiguration("sqruff")
+    .get<boolean>("postgresOnly", false);
+  const postgresDialectMap = Object.fromEntries(
+    postgresLanguages.map((language) => [language, "postgres"]),
+  );
   const readDialectMap = () =>
-    vscode.workspace
-      .getConfiguration("sqruff")
-      .get<Record<string, string>>("dialectMap") ?? {};
-  const languages = new Set([
-    "sql",
-    "tsql",
-    "mssql",
-    "postgres",
-    "postgresql",
-    "pgsql",
-    "plpgsql",
-    ...Object.keys(readDialectMap()),
-  ]);
+    postgresOnly
+      ? postgresDialectMap
+      : (vscode.workspace
+          .getConfiguration("sqruff")
+          .get<Record<string, string>>("dialectMap") ?? {});
+  const languages = new Set(
+    postgresOnly
+      ? postgresLanguages
+      : [
+          "sql",
+          "tsql",
+          "mssql",
+          ...postgresLanguages,
+          ...Object.keys(readDialectMap()),
+        ],
+  );
 
   const lspSearchPaths = [
     path.join(
@@ -124,7 +134,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     cl,
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration("sqruff.dialectMap")) {
+      if (!postgresOnly && event.affectsConfiguration("sqruff.dialectMap")) {
         void cl.restart();
       }
     }),
