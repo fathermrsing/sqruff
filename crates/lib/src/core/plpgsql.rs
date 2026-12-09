@@ -38,6 +38,11 @@ pub fn format_plpgsql_bodies(linter: &Linter, sql: &str) -> String {
     let mut cursor = 0;
 
     for span in spans {
+        for (start, end) in span.header_breaks.into_iter().flatten() {
+            out.push_str(&normalised[cursor..start]);
+            out.push('\n');
+            cursor = end;
+        }
         out.push_str(&normalised[cursor..span.inner_start]);
         let body = &normalised[span.inner_start..span.inner_end];
         let formatted = match span.kind {
@@ -72,6 +77,7 @@ enum BodyKind {
 
 #[derive(Debug)]
 struct BodySpan {
+    header_breaks: [Option<(usize, usize)>; 2],
     inner_start: usize,
     inner_end: usize,
     kind: BodyKind,
@@ -567,6 +573,7 @@ fn inspect_statement_for_body(src: &str, stmt: &[Tok], out: &mut Vec<BodySpan>) 
             for t in &sig {
                 if let TokKind::DollarQuoted { tag_len } = t.kind {
                     out.push(BodySpan {
+                        header_breaks: [None; 2],
                         inner_start: t.start + tag_len,
                         inner_end: t.end - tag_len,
                         kind,
@@ -588,10 +595,42 @@ fn inspect_statement_for_body(src: &str, stmt: &[Tok], out: &mut Vec<BodySpan>) 
         return;
     }
 
-    let mut lang: Option<&str> = None;
-    for w in sig.windows(2) {
-        if w[0].is_word_ci(src, "LANGUAGE") {
-            lang = Some(w[1].text(src).trim_matches('\''));
+    let mut lang = None;
+    let mut returns_break = None;
+    let mut body = None;
+    let mut depth = 0usize;
+    let mut seen_parameters = false;
+    let inline_gap = |left: &Tok, right: &Tok| {
+        src[left.end..right.start]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t'))
+            .then_some((left.end, right.start))
+    };
+    for (i, token) in sig.iter().enumerate() {
+        let next = sig.get(i + 1).copied();
+        match token.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && !seen_parameters {
+                    seen_parameters = true;
+                    if let Some(next) = next.filter(|t| t.is_word_ci(src, "RETURNS")) {
+                        returns_break = inline_gap(token, next);
+                    }
+                }
+            }
+            _ if depth == 0 && seen_parameters => {
+                if token.is_word_ci(src, "LANGUAGE") {
+                    lang = next.map(|t| t.text(src).trim_matches('\''));
+                } else if token.is_word_ci(src, "AS") {
+                    if let Some(next) = next {
+                        if let TokKind::DollarQuoted { tag_len } = next.kind {
+                            body = Some((next, tag_len, inline_gap(sig[i - 1], token)));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let kind = match lang {
@@ -600,17 +639,13 @@ fn inspect_statement_for_body(src: &str, stmt: &[Tok], out: &mut Vec<BodySpan>) 
         _ => return,
     };
 
-    for w in sig.windows(2) {
-        if w[0].is_word_ci(src, "AS") {
-            if let TokKind::DollarQuoted { tag_len } = w[1].kind {
-                out.push(BodySpan {
-                    inner_start: w[1].start + tag_len,
-                    inner_end: w[1].end - tag_len,
-                    kind,
-                });
-                break;
-            }
-        }
+    if let Some((token, tag_len, as_break)) = body {
+        out.push(BodySpan {
+            header_breaks: [returns_break, as_break],
+            inner_start: token.start + tag_len,
+            inner_end: token.end - tag_len,
+            kind,
+        });
     }
 }
 
@@ -1852,11 +1887,24 @@ SET work_mem TO '8MB' AS $function$
 
         println!("=== FORMATTED ===\n{pass1}\n=================");
         assert_eq!(pass1, pass2, "PL/pgSQL formatting must be idempotent");
+        assert!(pass1.contains("order_sync.make_snapshot()\nRETURNS TABLE ("));
+        assert!(pass1.contains("SET work_mem TO '8MB'\nAS $function$\nDECLARE"));
         assert!(pass1.contains("DECLARE\n  b uuid := gen_random_uuid();"));
         assert!(pass1.contains("INTO STRICT previous_cutoff"));
         assert!(pass1.contains("INTO n, sz"));
         assert!(pass1.contains("PERFORM pg_advisory_xact_lock(73124, 881);"));
         assert!(pass1.contains("RETURN QUERY SELECT"));
+    }
+
+    #[test]
+    fn routine_header_breaks_preserve_comments_and_ignore_nested_keywords() {
+        let sql = "CREATE FUNCTION f(x text DEFAULT CAST('x' AS text)) /* keep */ RETURNS text\r\nLANGUAGE plpgsql AS $body$BEGIN RETURN x; END;$body$;\r\nSELECT $$AS RETURNS$$;\r\n";
+        let linter = pg_linter();
+        let formatted = format_plpgsql_bodies(&linter, sql);
+        assert!(formatted.contains("AS text)) /* keep */ RETURNS text\r\n"));
+        assert!(formatted.contains("LANGUAGE plpgsql\r\nAS $body$\r\n"));
+        assert!(formatted.ends_with("SELECT $$AS RETURNS$$;\r\n"));
+        assert_eq!(formatted, format_plpgsql_bodies(&linter, &formatted));
     }
 
     #[test]
